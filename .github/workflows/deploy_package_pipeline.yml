@@ -1,5 +1,9 @@
-name: Pipeline Despliegue Dev -> QA -> Prod
-# Este workflow orquesta el despliegue de un paquete desde Dev a QA y luego a Prod en Appian.
+name: Pipeline Despliegue Package
+run-name: "Despliegue Package (EJEMPLO – ${{ inputs.package_name }}) · [${{ inputs.to_env == 'qa' && 'Dev → QA' || 'Dev → QA → Prod' }}]"
+
+# Orquesta la promoción de *packages*:
+#   · Dev → QA  (destino QA)
+#   · Dev → QA → Prod  (destino Prod)
 
 on:
   workflow_dispatch:
@@ -10,16 +14,30 @@ on:
       description:
         description: "Descripción del despliegue"
         required: false
+      to_env:
+        description: "Destino final"
+        required: true
+        type: choice
+        options:
+          - qa
+          - prod
+        default: qa
 
 jobs:
+  # -------------------------------------------------------------------
+  # 1) Exportar package desde Dev
+  # -------------------------------------------------------------------
   exportar:
-    uses: ./.github/workflows/wf_export.yml
+    uses: ./.github/workflows/wf_export_packages.yml
     with:
       package_name: ${{ inputs.package_name }}
       description: ${{ inputs.description }}
     secrets:
       API_KEY: ${{ secrets.API_KEY }}
 
+  # -------------------------------------------------------------------
+  # 2) QA: inspect + import  (siempre)
+  # -------------------------------------------------------------------
   inspeccionar_qa:
     needs: exportar
     uses: ./.github/workflows/wf_inspect.yml
@@ -40,7 +58,11 @@ jobs:
     secrets:
       API_KEY: ${{ secrets.API_KEY }}
 
+  # -------------------------------------------------------------------
+  # 3) Prod: inspect + import (solo si destino final = prod)
+  # -------------------------------------------------------------------
   inspeccionar_prod:
+    if: ${{ inputs.to_env == 'prod' }}
     needs: importar_qa
     uses: ./.github/workflows/wf_inspect.yml
     with:
@@ -51,6 +73,7 @@ jobs:
       API_KEY: ${{ secrets.API_KEY }}
 
   importar_prod:
+    if: ${{ inputs.to_env == 'prod' }}
     needs: inspeccionar_prod
     uses: ./.github/workflows/wf_import.yml
     with:
@@ -59,3 +82,4 @@ jobs:
       environment_name: prod
     secrets:
       API_KEY: ${{ secrets.API_KEY }}
+

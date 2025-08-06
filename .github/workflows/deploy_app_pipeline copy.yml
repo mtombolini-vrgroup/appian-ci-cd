@@ -1,0 +1,214 @@
+name: Pipeline Despliegue Aplicación
+
+on:
+  workflow_dispatch:
+    inputs:
+      application_name:
+        description: "Nombre de la aplicación a desplegar"
+        required: true
+      application_uuid:
+        description: "UUID de la aplicación a desplegaraaaa"
+        required: true
+      description:
+        description: "Descripción del despliegue"
+        required: false
+      from_env:
+        description: "Entorno origen"
+        required: true
+        type: choice
+        options:
+          - dev
+          - qa
+        default: dev
+      to_env:
+        description: "Entorno destino"
+        required: true
+        type: choice
+        options:
+          - qa
+          - prod
+        default: qa
+      include_qa:
+        description: "¿Incluir Staging QA?"
+        required: true
+        type: boolean
+        default: true
+
+# Título dinámico del pipeline
+run-name: "Despliegue App [${{ inputs.application_name }}] - [${{ inputs.from_env == 'dev' && inputs.to_env == 'qa' && 'Dev → QA' || inputs.from_env == 'dev' && inputs.to_env == 'prod' && inputs.include_qa && 'Dev → QA → Prod' || inputs.from_env == 'dev' && inputs.to_env == 'prod' && !inputs.include_qa && 'Dev → Prod' || inputs.from_env == 'qa' && inputs.to_env == 'prod' && 'QA → Prod' || 'Despliegue Desconocido' }}]"
+jobs:
+  # --------------------------------------------------------------------
+  # Validación/Registro de aplicación
+  # --------------------------------------------------------------------
+  validacion_inicial:
+    uses: ./.github/workflows/wf_app_deploy_validation.yml
+    with:
+      uuid: ${{ inputs.application_uuid }}
+      nombre: ${{ inputs.application_name }}
+      from_env: ${{ inputs.from_env }}
+      to_env: ${{ inputs.to_env }}
+    secrets:
+      OAUTH_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
+      OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+      OAUTH_TOKEN_URL: ${{ vars.OAUTH_TOKEN_URL }}
+      APPIAN_URL: ${{ vars.APPIAN_URL }}
+
+  # --------------------------------------------------------------------
+  # 1a) Exportación desde Dev
+  # --------------------------------------------------------------------
+  exportar_app_dev:
+    if: ${{ inputs.from_env == 'dev' }}
+    needs: [validacion_inicial]
+    uses: ./.github/workflows/wf_export_app.yml
+    with:
+      application_uuid: ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: dev
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+      OAUTH_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
+      OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+
+  # --------------------------------------------------------------------
+  # 1b) Extraer archivo de configuración desde Dev
+  # --------------------------------------------------------------------
+  extraer_template_dev:
+    needs: [validacion_inicial, exportar_app_dev]
+    if: ${{ inputs.from_env == 'dev' && (inputs.to_env == 'qa' || (inputs.include_qa && inputs.to_env == 'prod')) }}
+    uses: ./.github/workflows/wf_extract_template.yml
+    with:
+      export_uuid: ${{ needs.exportar_app_dev.outputs.export_uuid }}
+      application_name: Export App - ${{ inputs.application_uuid }}
+      environment_name: qa
+      source_environment: dev
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+      PAT_BOT: ${{ secrets.PAT_BOT }}
+
+  # --------------------------------------------------------------------
+  # 1c) Exportación desde QA
+  exportar_app_qa:
+    if: ${{ inputs.from_env == 'qa' }}
+    needs: [validacion_inicial]
+    uses: ./.github/workflows/wf_export_app.yml
+    with:
+      application_uuid: ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: qa
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+      OAUTH_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
+      OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+
+
+  # --------------------------------------------------------------------
+  # 2a) Inspección en QA desde Dev
+  # --------------------------------------------------------------------
+  inspeccionar_qa:
+    needs: [validacion_inicial, extraer_template_dev]
+    if: ${{ inputs.from_env == 'dev' && (inputs.to_env == 'qa' || (inputs.include_qa && inputs.to_env == 'prod')) }}
+    uses: ./.github/workflows/wf_inspect.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: qa
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 3a) Importación en QA desde Dev
+  # --------------------------------------------------------------------
+  importar_qa:
+    needs: [validacion_inicial, inspeccionar_qa]
+    if: ${{ inputs.from_env == 'dev' && (inputs.to_env == 'qa' || (inputs.include_qa && inputs.to_env == 'prod')) }}
+    uses: ./.github/workflows/wf_import.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: qa
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 4a) Inspección en Producción desde QA
+  # --------------------------------------------------------------------
+  inspeccionar_prod_qa:
+    needs: [validacion_inicial, exportar_app_qa]
+    if: ${{ inputs.from_env == 'qa' && inputs.to_env == 'prod' }}
+    uses: ./.github/workflows/wf_inspect.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 5a) Importacion en Producción desde QA
+  # --------------------------------------------------------------------
+  importar_prod_qa:
+    needs: [validacion_inicial, inspeccionar_prod_qa]
+    if: ${{ inputs.from_env == 'qa' && inputs.to_env == 'prod' }}
+    uses: ./.github/workflows/wf_import.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 2b) Inspección en Producción directa desde Dev
+  # --------------------------------------------------------------------
+  inspeccionar_prod_dev_directo:
+    needs: [validacion_inicial, exportar_app_dev]
+    if: ${{ inputs.from_env == 'dev' && inputs.to_env == 'prod' && !inputs.include_qa }}
+    uses: ./.github/workflows/wf_inspect.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 3b) Importación en Producción directa desde Dev
+  # --------------------------------------------------------------------
+  importar_prod_dev:
+    needs: [validacion_inicial, inspeccionar_prod_dev_directo]
+    if: ${{ inputs.from_env == 'dev' && inputs.to_env == 'prod' && !inputs.include_qa }}
+    uses: ./.github/workflows/wf_import.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 4b) Inspección en Producción desde QA (dev→qa→prod)
+  # --------------------------------------------------------------------
+  inspeccionar_prod_qa_via_dev:
+    needs: [validacion_inicial, importar_qa]
+    if: ${{ inputs.from_env == 'dev' && inputs.to_env == 'prod' && inputs.include_qa }}
+    uses: ./.github/workflows/wf_inspect.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 5b) Importación en Producción desde QA (dev→qa→prod)
+  # --------------------------------------------------------------------
+  importar_prod_qa_via_dev:
+    needs: [validacion_inicial, inspeccionar_prod_qa_via_dev]
+    if: ${{ inputs.from_env == 'dev' && inputs.to_env == 'prod' && inputs.include_qa }}
+    uses: ./.github/workflows/wf_import.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}

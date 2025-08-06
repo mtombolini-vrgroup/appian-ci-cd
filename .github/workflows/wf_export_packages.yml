@@ -1,0 +1,172 @@
+name: Exportar paquete Appian
+
+on:
+  workflow_call:
+    inputs:
+      package_name:   # nombre lógico elegido por el usuario
+        required: true
+        type: string
+      description:
+        required: false
+        type: string
+    secrets:
+      API_KEY:
+        required: true
+
+  workflow_dispatch:
+    inputs:
+      package_name:
+        description: "Nombre lógico del paquete (sin .zip)"
+        required: true
+        type: string
+      description:
+        description: "Descripción del paquete"
+        required: false
+        type: string
+
+jobs:
+  export-package:
+    runs-on: ubuntu-latest
+    environment: dev        # origen fijo Dev
+
+    steps:
+      # ───────────────────────────── repositorio ──────────────────────────
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar dependencias
+        run: |
+          sudo apt-get update -qq
+          sudo apt-get install -y jq
+
+      # ───────────────────────────── validaciones ─────────────────────────
+      - name: Validar URL
+        run: |
+          if [ -z "${{ vars.URL }}" ]; then
+            echo "❌ Error: URL no está definido."
+            exit 1
+          fi
+
+      # ─────────────────── consultar paquetes de aplicaciones ─────────────
+      - name: Consultar paquetes de aplicaciones
+        run: |
+          echo "{}" > config/packages_result.json
+          for row in $(jq -r 'to_entries|map("\(.key)=\(.value)")|.[]' config/apps_config.json); do
+            app_name=$(echo $row | cut -d '=' -f 1)
+            app_uuid=$(echo $row | cut -d '=' -f 2)
+
+            echo "🔍 Consultando paquetes para $app_name ($app_uuid)…"
+            response=$(curl --silent --location --request GET \
+              "${{ vars.URL }}/suite/deployment-management/v2/applications/$app_uuid/packages" \
+              --header "appian-api-key: ${{ secrets.API_KEY }}" \
+              --header "Content-Type: application/json")
+
+            if [ "$(echo "$response" | jq -r '.packages')" != "null" ]; then
+              echo "$response" | jq -r --arg app "$app_name" \
+                '.packages | map({(.name): .uuid}) | add | {($app): .}' \
+                > tmp.json
+              jq -s 'add' config/packages_result.json tmp.json > merged.json
+              mv merged.json config/packages_result.json
+            else
+              echo "❌ Error consultando $app_name. Respuesta:"
+              echo "$response"
+            fi
+          done
+
+      # ─────── obtener UUID del package (deployment_uuid) ────────────────
+      - name: Obtener UUID del paquete desde JSON local
+        id: obtener_uuid
+        run: |
+          deployment_uuid=$(jq -r \
+            'to_entries[] | .value as $app | select($app | has("${{ inputs.package_name }}")) | $app["${{ inputs.package_name }}"]' \
+            config/packages_result.json)
+          echo "UUID resuelto: $deployment_uuid"
+          echo "deployment_uuid=$deployment_uuid" >> "$GITHUB_OUTPUT"
+
+      # ───────────── directorio final deployments/pkg-<uuid>/YYYY/MM ─────
+      - name: Definir directorio destino
+        id: set_dir
+        run: |
+          DATE_PATH=$(date -u +'%Y/%m')
+          TARGET_DIR="deployments/pkg-${{ steps.obtener_uuid.outputs.deployment_uuid }}/$DATE_PATH"
+          echo "TARGET_DIR=$TARGET_DIR" >> "$GITHUB_ENV"
+          mkdir -p "$TARGET_DIR"
+
+      # ───────────────── exportar package desde Appian ────────────────────
+      - name: Exportar paquete desde Appian Dev
+        run: |
+          curl --location --request POST "${{ vars.URL }}/suite/deployment-management/v2/deployments" \
+            --header "appian-api-key: ${{ secrets.API_KEY }}" \
+            --header "Action-Type: export" \
+            --form 'json={
+              "exportType": "package",
+              "uuids": ["${{ steps.obtener_uuid.outputs.deployment_uuid }}"],
+              "name": "${{ inputs.package_name }}",
+              "description": "${{ inputs.description }}"
+            }' \
+            --output export_response.json
+
+      - name: Verificar respuesta cruda de exportación
+        run: |
+          echo "🔍 Contenido de export_response.json:"
+          cat export_response.json
+
+      - name: Extraer UUID de la exportación
+        id: extract_uuid
+        run: |
+          export_uuid=$(jq -r '.uuid' export_response.json)
+          echo "UUID de exportación: $export_uuid"
+          echo "export_uuid=$export_uuid" >> "$GITHUB_OUTPUT"
+
+      - name: Esperar a que la exportación se complete
+        run: |
+          status="IN_PROGRESS"
+          while [ "$status" == "IN_PROGRESS" ]; do
+            sleep 10
+            response=$(curl --silent --location --request GET \
+              "${{ vars.URL }}/suite/deployment-management/v2/deployments/${{ steps.extract_uuid.outputs.export_uuid }}" \
+              --header "appian-api-key: ${{ secrets.API_KEY }}")
+            status=$(echo "$response" | jq -r '.status')
+            echo "Estado actual: $status"
+          done
+          if [ "$status" != "COMPLETED" ]; then
+            echo "La exportación falló con estado: $status"
+            exit 1
+          fi
+
+      # ────────────── descargar ZIP a la carpeta TARGET_DIR ───────────────
+      - name: Descargar paquete exportado
+        run: |
+          package_url=$(curl --silent --location --request GET \
+            "${{ vars.URL }}/suite/deployment-management/v2/deployments/${{ steps.extract_uuid.outputs.export_uuid }}" \
+            --header "appian-api-key: ${{ secrets.API_KEY }}" | jq -r '.packageZip')
+
+          echo "URL del packageZip: $package_url"
+
+          if [ -z "$package_url" ] || [ "$package_url" == "null" ]; then
+            echo "❌ No se encontró packageZip."
+            exit 1
+          fi
+
+          curl --location --request GET "$package_url" \
+            --header "appian-api-key: ${{ secrets.API_KEY }}" \
+            --output "$TARGET_DIR/Pkg_${{ inputs.package_name }}.zip"
+
+      - name: Confirmar paquete exportado
+        run: ls -lh "$TARGET_DIR"
+
+      # ──────────────── subir como artefacto de GitHub ────────────────────
+      - name: Subir artefacto del paquete exportado
+        uses: actions/upload-artifact@v4
+        with:
+          name: pkg-${{ inputs.package_name }}
+          path: ${{ env.TARGET_DIR }}/Pkg_${{ inputs.package_name }}.zip
+
+      # ───────────────────── commit al repositorio ────────────────────────
+      - name: Hacer commit del paquete exportado
+        run: |
+          git config user.name "github-actions"
+          git config user.email "github-actions@github.com"
+          git add "$TARGET_DIR/Pkg_${{ inputs.package_name }}.zip"
+          git commit -m "Add exported package ${{ inputs.package_name }}.zip"
+          git push

@@ -1,6 +1,4 @@
-
-
-name: Pipeline Despliegue Aplicación Dev -> QA -> (opcional Prod)
+name: Pipeline Despliegue Aplicación
 
 on:
   workflow_dispatch:
@@ -11,37 +9,109 @@ on:
       description:
         description: "Descripción del despliegue"
         required: false
-      deploy_to_prod:
-        description: "¿Promover también a Producción?"
+      from_env:
+        description: "Entorno origen"
         required: true
         type: choice
         options:
-          - "true"
-          - "false"
-        default: "false"
+          - dev
+          - qa
+        default: dev
+      to_env:
+        description: "Entorno destino"
+        required: true
+        type: choice
+        options:
+          - qa
+          - prod
+        default: qa
+      include_qa:
+        description: "¿Incluir Staging QA?"
+        required: true
+        type: boolean
+        default: true
 
+# Título dinámico del pipeline
+run-name: "Despliegue App (EJEMPLO) - [${{ inputs.from_env == 'dev' && inputs.to_env == 'qa' && 'Dev → QA' || inputs.from_env == 'dev' && inputs.to_env == 'prod' && inputs.include_qa && 'Dev → QA → Prod' || inputs.from_env == 'dev' && inputs.to_env == 'prod' && !inputs.include_qa && 'Dev → Prod' || inputs.from_env == 'qa' && inputs.to_env == 'prod' && 'QA → Prod' || 'Despliegue Desconocido' }}]"
 jobs:
-  exportar_app:
+  # --------------------------------------------------------------------
+  # 0) Validación de la combinación elegida
+  # --------------------------------------------------------------------
+  validate_path:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar combinación de entornos
+        run: |
+          if [ "${{ inputs.from_env }}" = "${{ inputs.to_env }}" ]; then
+            echo "::error::El entorno origen y destino deben ser distintos."
+            exit 1
+          fi
+
+  # --------------------------------------------------------------------
+  # 1a) Exportación desde Dev
+  # --------------------------------------------------------------------
+  exportar_app_dev:
+    if: ${{ inputs.from_env == 'dev' }}
+    needs: [validate_path]
     uses: ./.github/workflows/wf_export_app.yml
     with:
       application_uuid: ${{ inputs.application_uuid }}
       description: ${{ inputs.description }}
+      environment_name: dev
     secrets:
       API_KEY: ${{ secrets.API_KEY }}
 
-  importar_qa:
-    needs: exportar_app
-    uses: ./.github/workflows/wf_import.yml
+  # --------------------------------------------------------------------
+  # 1b) Extraer archivo de configuración desde Dev
+  # --------------------------------------------------------------------
+  extraer_template_dev:
+    needs: [exportar_app_dev]
+    if: ${{ inputs.from_env == 'dev' && (inputs.to_env == 'qa' || (inputs.include_qa && inputs.to_env == 'prod')) }}
+    uses: ./.github/workflows/wf_extract_template.yml
     with:
-      package_name: Export App - ${{ inputs.application_uuid }}
+      export_uuid: ${{ needs.exportar_app_dev.outputs.export_uuid }}
+      application_name: Export App - ${{ inputs.application_uuid }}
+      environment_name: qa
+      source_environment: dev
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+      PAT_BOT: ${{ secrets.PAT_BOT }}
+
+  # --------------------------------------------------------------------
+  # 1c) Exportación desde QA
+  # --------------------------------------------------------------------
+  exportar_app_qa:
+    if: ${{ inputs.from_env == 'qa' }}
+    needs: [validate_path]
+    uses: ./.github/workflows/wf_export_app.yml
+    with:
+      application_uuid: ${{ inputs.application_uuid }}
       description: ${{ inputs.description }}
       environment_name: qa
     secrets:
       API_KEY: ${{ secrets.API_KEY }}
 
-  importar_prod:
-    if: ${{ inputs.deploy_to_prod == 'true' }}
-    needs: importar_qa
+
+  # --------------------------------------------------------------------
+  # 4a) Inspección en Producción desde QA
+  # --------------------------------------------------------------------
+  inspeccionar_prod_qa:
+    needs: [exportar_app_qa]
+    if: ${{ inputs.from_env == 'qa' && inputs.to_env == 'prod' }}
+    uses: ./.github/workflows/wf_inspect.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 5a) Importacion en Producción desde QA
+  # --------------------------------------------------------------------
+  importar_prod_qa:
+    needs: [inspeccionar_prod_qa]
+    if: ${{ inputs.from_env == 'qa' && inputs.to_env == 'prod' }}
     uses: ./.github/workflows/wf_import.yml
     with:
       package_name: Export App - ${{ inputs.application_uuid }}
@@ -49,3 +119,76 @@ jobs:
       environment_name: prod
     secrets:
       API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 2b) Inspección en Producción directa desde Dev
+  # --------------------------------------------------------------------
+  inspeccionar_prod_dev_directo:
+    needs: [exportar_app_dev]
+    if: ${{ inputs.from_env == 'dev' && inputs.to_env == 'prod' && !inputs.include_qa }}
+    uses: ./.github/workflows/wf_inspect.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+  # --------------------------------------------------------------------
+  # 3b) Importación en Producción directa desde Dev
+  # --------------------------------------------------------------------
+  importar_prod_dev:
+    needs: [inspeccionar_prod_dev_directo]
+    if: ${{ inputs.from_env == 'dev' && inputs.to_env == 'prod' && !inputs.include_qa }}
+    uses: ./.github/workflows/wf_import.yml
+    with:
+      package_name: Export App - ${{ inputs.application_uuid }}
+      description: ${{ inputs.description }}
+      environment_name: prod
+    secrets:
+      API_KEY: ${{ secrets.API_KEY }}
+
+---
+name: Inspección e Importación tras Merge de Pull Request
+
+on:
+  pull_request:
+    types: [closed]
+
+jobs:
+  inspeccionar_y_importar_post_merge:
+    if: github.event.pull_request.merged == true
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+        with:
+          ref: main
+
+      - name: Determinar entorno y app desde ruta del archivo
+        id: contexto
+        run: |
+          FILE=$(git diff-tree --no-commit-id --name-only -r ${{ github.event.pull_request.merge_commit_sha }} | grep '.properties')
+          echo "Archivo mergeado: $FILE"
+          ENV_NAME=$(echo "$FILE" | cut -d '/' -f2 | cut -d '-' -f2)
+          APP_NAME=$(basename "$FILE" | sed 's/Custom_File_Template_//' | sed 's/.properties//')
+          echo "environment_name=$ENV_NAME" >> $GITHUB_OUTPUT
+          echo "application_name=$APP_NAME" >> $GITHUB_OUTPUT
+
+      - name: Inspeccionar Appian
+        uses: ./.github/workflows/wf_inspect.yml
+        with:
+          package_name: Export App - ${{ steps.contexto.outputs.application_name }}
+          description: Inspección post-merge .properties
+          environment_name: ${{ steps.contexto.outputs.environment_name }}
+        secrets:
+          API_KEY: ${{ secrets.API_KEY }}
+
+      - name: Importar Appian
+        uses: ./.github/workflows/wf_import.yml
+        with:
+          package_name: Export App - ${{ steps.contexto.outputs.application_name }}
+          description: Importación post-merge
+          environment_name: ${{ steps.contexto.outputs.environment_name }}
+        secrets:
+          API_KEY: ${{ secrets.API_KEY }}

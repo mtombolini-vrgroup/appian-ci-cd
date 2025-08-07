@@ -1,0 +1,112 @@
+# .github/workflows/wf_app_deploy_validation.yml
+name: Validacion Inicial App
+
+on:
+  workflow_dispatch:
+    inputs:
+      uuid:
+        description: "UUID de la App"
+        required: true
+      nombre:
+        description: "Nombre de la App"
+        required: true
+      from_env:
+        description: "Entorno de origen"
+        required: true
+      to_env:
+        description: "Entorno de destino"
+        required: true
+
+  workflow_call:
+    inputs:
+      uuid:
+        required: true
+        type: string
+      nombre:
+        required: true
+        type: string
+      from_env:
+        required: true
+        type: string
+      to_env:
+        required: true
+        type: string
+    secrets:
+      OAUTH_CLIENT_ID:
+        required: true
+      OAUTH_CLIENT_SECRET:
+        required: true
+      OAUTH_TOKEN_URL:
+        required: true
+      APPIAN_URL:
+        required: true
+    outputs:
+      existe:
+        description: "La app ya estaba registrada"
+        value: ${{ jobs.verificar_app.outputs.existe }}
+        
+jobs:
+  validar_entornos:
+    runs-on: ubuntu-latest
+    steps:
+      - name: Validar entornos origen y destino
+        run: |
+          if [[ "${{ github.event.inputs.from_env }}" == "${{ github.event.inputs.to_env }}" ]]; then
+            echo "❌ Error: Los entornos de origen y destino no pueden ser iguales. Abortando pipeline."
+            exit 1
+          fi
+
+  verificar_app:
+    runs-on: ubuntu-latest
+    needs: validar_entornos
+    outputs:
+      existe: ${{ steps.verificar.outputs.existe }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v3
+        if: success()
+
+      - name: Verificar si la app ya está registrada
+        id: verificar
+        if: success()
+        run: |
+          chmod +x ./scripts/auth.sh
+          chmod +x ./scripts/get_apps.sh
+
+          echo "🔍 Consultando si la app ya existe..."
+          EXISTING_APP=$(./scripts/get_apps.sh "${{ github.event.inputs.uuid }}")
+          # Limpia espacios, tabs y saltos de línea de la variable EXISTING_APP
+          UUID_TRIMMED=$(echo "$EXISTING_APP" | tr -d '[:space:]')
+          echo "DEBUG: EXISTING_APP=[$EXISTING_APP]"
+          echo "DEBUG: UUID_TRIMMED=[$UUID_TRIMMED]"
+          if [[ -n "$UUID_TRIMMED" ]]; then
+            echo "✅ La aplicación ya está registrada. UUID: $UUID_TRIMMED"
+            echo "existe=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "🆕 Aplicación no registrada"
+            echo "existe=false" >> "$GITHUB_OUTPUT"
+          fi
+        env:
+          OAUTH_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
+          OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+          OAUTH_TOKEN_URL: ${{ vars.OAUTH_TOKEN_URL }}
+          APPIAN_URL: ${{ vars.APPIAN_URL }}
+
+  registrar_app:
+    runs-on: ubuntu-latest
+    needs: verificar_app
+    if: needs.verificar_app.outputs.existe == 'false'
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v3
+
+      - name: Registrar nueva aplicación
+        run: |
+          chmod +x ./scripts/auth.sh
+          chmod +x ./scripts/register_app.sh
+          ./scripts/register_app.sh "${{ github.event.inputs.uuid }}" "${{ github.event.inputs.nombre }}"
+        env:
+          OAUTH_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
+          OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+          OAUTH_TOKEN_URL: ${{ vars.OAUTH_TOKEN_URL }}
+          APPIAN_URL: ${{ vars.APPIAN_URL }}

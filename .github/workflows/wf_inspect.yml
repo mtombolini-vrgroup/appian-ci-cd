@@ -52,11 +52,6 @@ jobs:
           git config --global user.name "github-actions"
           git pull origin $(git rev-parse --abbrev-ref HEAD)
 
-      - name: Listar contenido del directorio de paquetes
-        run: |
-          echo "Contenido de deployments/dev:"
-          ls -lh deployments/dev
-
       - name: Validar URL
         run: |
           if [ -z "${{ vars.URL }}" ]; then
@@ -64,23 +59,52 @@ jobs:
             exit 1
           fi
 
-      - name: Verificar existencia del paquete
+      - name: Verificar existencia del archivo
         run: |
-          echo "Verificando existencia del archivo deployments/dev/${{ inputs.package_name }}.zip"
-          if [ ! -f "deployments/dev/${{ inputs.package_name }}.zip" ]; then
-            echo "❌ El archivo no existe: deployments/dev/${{ inputs.package_name }}.zip"
+          # ── Normalizar nombre recibido ──────────────────────────────────
+          CLEAN_NAME=$(echo "${{ inputs.package_name }}" \
+                       | sed -e 's/^Export App - //' -e 's/\.zip$//')
+
+          # ── 1ᵉʳ intento: buscar paquete (packages) ───────────────────────
+          ZIP_PATH=$(find deployments/pkg-* -type f -name "Pkg_${CLEAN_NAME}.zip" 2>/dev/null | head -n 1)
+
+          # ── 2ᵒ intento: buscar aplicación (apps) ────────────────────────
+          if [ -z "$ZIP_PATH" ]; then
+            ZIP_PATH=$(find deployments/app-* -type f -name "Export_App_${CLEAN_NAME}.zip" 2>/dev/null | head -n 1)
+          fi
+
+          if [ -z "$ZIP_PATH" ]; then
+            echo "❌ No se encontró Pkg_${CLEAN_NAME}.zip ni Export_App_${CLEAN_NAME}.zip en deployments/"
             exit 1
+          fi
+
+          BASENAME=$(basename "$ZIP_PATH")
+          echo "✅ Archivo encontrado: $ZIP_PATH"
+          echo "ZIP_PATH=$ZIP_PATH"   >> "$GITHUB_ENV"
+          echo "BASENAME=$BASENAME"   >> "$GITHUB_ENV"
+
+      - name: Buscar archivo de configuración asociado
+        id: config_check
+        run: |
+          APP_NAME=$(echo "${{ inputs.package_name }}" | sed -e 's/^Export App - //' -e 's/\.zip$//')
+          CONFIG_PATH="deployments/app-${{ inputs.environment_name }}/Custom_File_Template_${APP_NAME}.properties"
+
+          if [ -f "$CONFIG_PATH" ]; then
+            echo "✅ Archivo de configuración encontrado: $CONFIG_PATH"
+            echo "CONFIG_FILE_PRESENT=true" >> $GITHUB_ENV
+            echo "config_file_path=$CONFIG_PATH" >> $GITHUB_OUTPUT
+          else
+            echo "⚠️ No se encontró archivo de configuración para $APP_NAME. Continuando sin él."
+            echo "CONFIG_FILE_PRESENT=false" >> $GITHUB_ENV
           fi
 
       - name: Ejecutar inspección en Appian en ${{ inputs.environment_name }}
         run: |
           curl --location --request POST "${{ vars.URL }}/suite/deployment-management/v2/inspections" \
-          --header "appian-api-key: ${{ secrets.API_KEY }}" \
-          --form 'json={
-            "packageFileName": "${{ inputs.package_name }}.zip"
-          }' \
-          --form "packageFileName=@deployments/dev/${{ inputs.package_name }}.zip" \
-          --output inspection_response.json
+            --header "appian-api-key: ${{ secrets.API_KEY }}" \
+            --form "json={\"packageFileName\": \"${BASENAME}\"}" \
+            --form "packageFileName=@${ZIP_PATH}" \
+            --output inspection_response.json
 
       - name: Verificar respuesta cruda de inspección
         run: |

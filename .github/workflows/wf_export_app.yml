@@ -9,9 +9,24 @@ on:
       description:
         required: false
         type: string
+      environment_name:
+        description: "Entorno origen de la exportación (dev, qa, prod)"
+        required: true
+        type: string
     secrets:
       API_KEY:
         required: true
+      OAUTH_CLIENT_ID:
+        required: true
+      OAUTH_CLIENT_SECRET:
+        required: true
+
+    outputs:
+      export_uuid:
+        description: "UUID de exportación"
+        value: ${{ jobs.export_app.outputs.export_uuid }}
+
+         
   workflow_dispatch:
     inputs:
       application_uuid:
@@ -22,11 +37,21 @@ on:
         description: "Descripción del export"
         required: false
         type: string
+      environment_name:
+        description: "Entorno origen de la exportación (dev, qa, prod)"
+        required: true
+        type: string
+
 
 jobs:
-  export_app:
+  preparar_export:
     runs-on: ubuntu-latest
-    environment: dev
+    environment: ${{ inputs.environment_name }}
+    env:
+      OAUTH_CLIENT_ID: ${{ secrets.OAUTH_CLIENT_ID }}
+      OAUTH_CLIENT_SECRET: ${{ secrets.OAUTH_CLIENT_SECRET }}
+      OAUTH_TOKEN_URL: ${{ vars.OAUTH_TOKEN_URL }}
+      APPIAN_URL: ${{ vars.APPIAN_URL }}
 
     steps:
       - name: Checkout del repositorio
@@ -38,6 +63,44 @@ jobs:
             echo "❌ Error: URL no está definido."
             exit 1
           fi
+
+      # Nuevo paso: Obtener nombre real de la aplicación desde Appian y sanitizarlo
+      - name: Obtener nombre real de la aplicación y sanitizar
+        id: get_app_name
+        run: |
+          # Este paso usa la nueva opción 'nombre' del script get_apps.sh para extraer directamente el nombre de la app desde Appian,
+          # evitando tener que parsear el JSON dentro del pipeline.
+          app_name=$(scripts/get_apps.sh "${{ inputs.application_uuid }}" nombre)
+          echo "Nombre real de la aplicación: $app_name"
+
+          if [ -z "$app_name" ]; then
+            echo "❌ No se pudo obtener el nombre real de la aplicación."
+            exit 1
+          fi
+
+          # Sanitizar nombre para usar en archivos: minúsculas, sin espacios ni símbolos raros
+          app_name_clean=$(echo "$app_name" | tr '[:upper:]' '[:lower:]' | sed 's/[^a-z0-9]/_/g' | sed 's/_\+/_/g' | sed 's/^_//;s/_$//')
+          echo "Nombre sanitizado para archivos: $app_name_clean"
+
+          echo "app_name=$app_name" >> $GITHUB_OUTPUT
+          echo "app_name_clean=$app_name_clean" >> $GITHUB_OUTPUT
+
+    # Outputs del job para compartir con otros jobs
+    outputs:
+      app_name: ${{ steps.get_app_name.outputs.app_name }}
+      app_name_clean: ${{ steps.get_app_name.outputs.app_name_clean }}
+
+  exportar_app:
+    needs: preparar_export
+    outputs:
+      export_uuid: ${{ steps.extract_uuid.outputs.export_uuid }}
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.environment_name }}
+    steps:
+      - name: Checkout repo
+        uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
 
       - name: Exportar aplicación desde Appian Dev
         run: |
@@ -62,22 +125,13 @@ jobs:
         run: |
           export_uuid=$(jq -r '.uuid' export_response.json)
           echo "UUID de exportación: $export_uuid"
-          echo "export_uuid=$export_uuid" >> $GITHUB_OUTPUT
 
-      - name: Registrar UUID de la aplicación
-        run: |
-          # Determinar nombre de la aplicación desde export_response.json
-          app_name=$(jq -r '.name' export_response.json)
-          mkdir -p config
-          if [ ! -f config/apps_config.json ]; then
-            echo "{}" > config/apps_config.json
+          if [ -z "$export_uuid" ] || [ "$export_uuid" == "null" ]; then
+            echo "❌ export_uuid está vacío o no válido"
+            exit 1
           fi
-          # Registrar sólo el UUID de la aplicación usando su nombre como clave
-          jq --arg key "$app_name" --arg uuid "${{ inputs.application_uuid }}" \
-            '.[$key] = $uuid' \
-            config/apps_config.json > config/apps_config.tmp && mv config/apps_config.tmp config/apps_config.json
-          echo "apps_config.json actualizado:"
-          cat config/apps_config.json
+
+          echo "export_uuid=$export_uuid" >> $GITHUB_OUTPUT
 
       - name: Esperar a que la exportación se complete
         run: |
@@ -96,8 +150,12 @@ jobs:
 
       - name: Descargar aplicación exportada
         run: |
-          package_url=$(curl --location --request GET "${{ vars.URL }}/suite/deployment-management/v2/deployments/${{ steps.extract_uuid.outputs.export_uuid }}" \
-          --header "appian-api-key: ${{ secrets.API_KEY }}" | jq -r '.packageZip')
+          response=$(curl --location --request GET "${{ vars.URL }}/suite/deployment-management/v2/deployments/${{ steps.extract_uuid.outputs.export_uuid }}" \
+            --header "appian-api-key: ${{ secrets.API_KEY }}")
+
+          echo "$response" > export_final_response.json
+
+          package_url=$(echo "$response" | jq -r '.packageZip')
 
           echo "URL del packageZip: $package_url"
 
@@ -106,29 +164,96 @@ jobs:
             exit 1
           fi
 
-          mkdir -p "packages/Export App - ${{ inputs.application_uuid }}"
+          # Usar nombre sanitizado para el archivo ZIP y guardar en workspace raíz
           curl --location --request GET "$package_url" \
-          --header "appian-api-key: ${{ secrets.API_KEY }}" \
-          --output "packages/Export App - ${{ inputs.application_uuid }}/Export App - ${{ inputs.application_uuid }}.zip"
+            --header "appian-api-key: ${{ secrets.API_KEY }}" \
+            --output "Export_App_${{ needs.preparar_export.outputs.app_name_clean }}.zip"
 
-      - name: Confirmar aplicación exportada
-        run: ls -lh "packages/Export App - ${{ inputs.application_uuid }}"
+      - name: Listar recursos exportados disponibles
+        run: |
+          response=$(cat export_final_response.json)
+
+          echo "🔍 Revisión de recursos exportados:"
+          echo "---------------------------------"
+
+          echo "📦 packageZip:"
+          echo $response | jq -r '.packageZip // "❌ No disponible"'
+
+          echo "🧪 customizationFile:"
+          echo $response | jq -r '.customizationFile // "❌ No disponible"'
+
+          echo "📋 customizationFileTemplate:"
+          echo $response | jq -r '.customizationFileTemplate // "❌ No disponible"'
+
+          echo "🧱 databaseScripts:"
+          db_scripts=$(echo $response | jq -r '.databaseScripts[]?.url // empty')
+          if [ -z "$db_scripts" ]; then
+            echo "❌ No hay scripts de base de datos."
+          else
+            echo "$db_scripts"
+          fi
+
+          echo "🔌 pluginsZip:"
+          echo $response | jq -r '.pluginsZip // "❌ No disponible"'
+
+          echo "📄 deploymentLogUrl:"
+          echo $response | jq -r '.deploymentLogUrl // "❌ No disponible"'
 
       - name: Subir artefacto de la aplicación exportada
         uses: actions/upload-artifact@v4
         with:
-          name: app-${{ inputs.application_uuid }}
-          path: packages/Export App - ${{ inputs.application_uuid }}/Export App - ${{ inputs.application_uuid }}.zip
+          # Usar nombre sanitizado para el artefacto, sin rutas
+          name: app-${{ needs.preparar_export.outputs.app_name_clean }}
+          path: Export_App_${{ needs.preparar_export.outputs.app_name_clean }}.zip
 
-      - name: Guardar aplicación en el repositorio
-        run: |
-          mkdir -p deployments/dev
-          cp "packages/Export App - ${{ inputs.application_uuid }}/Export App - ${{ inputs.application_uuid }}.zip" "deployments/dev/Export App - ${{ inputs.application_uuid }}.zip"
+      - name: Verificar archivos ZIP exportados (debug)
+        run: ls -lh .
 
-      - name: Commit configuración y aplicación exportada
+      - name: Instalar GitHub CLI
         run: |
-          git config user.name "github-actions"
-          git config user.email "github-actions@github.com"
-          git add config/apps_config.json "deployments/dev/Export App - ${{ inputs.application_uuid }}.zip"
-          git commit -m "Update apps_config.json and add exported application for ${{ inputs.application_uuid }}"
-          git push
+          sudo apt-get update
+          sudo apt-get install -y gh
+
+      - name: Crear Release con GH CLI (con advertencia y tag explícito)
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          # Usar outputs del job 'preparar_export' para obtener nombre real y sanitizado de la app
+          APP_NAME="${{ needs.preparar_export.outputs.app_name }}"
+          APP_NAME_CLEAN="${{ needs.preparar_export.outputs.app_name_clean }}"
+          TAG="export-${{ inputs.environment_name }}-${APP_NAME_CLEAN}-${{ github.run_id }}"
+          ZIP_PATH="Export_App_${APP_NAME_CLEAN}.zip"
+
+          # Crear el release con advertencia y notas formateadas
+          gh release create "$TAG" "$ZIP_PATH" \
+            --title "Export App - $APP_NAME" \
+            --notes "$(
+              echo "⚠️ Este release puede incluir múltiples artefactos (ej: archivos '.zip', '.properties', '.sql', etc.) generados automáticamente por el pipeline de despliegue."
+              echo "**No usar los archivos de código fuente** ('Source code.zip' o 'Source code.tar.gz') generados por GitHub, ya que no forman parte del proceso de despliegue."
+              echo ""
+              echo "**Entorno de origen:** ${{ inputs.environment_name }}"
+              echo "**Descripción:** ${{ inputs.description }}"
+              echo "**Fecha:** $(date -u)"
+            )"
+
+#      - name: Crear Release en GitHub con artefacto Appian
+#        uses: softprops/action-gh-release@v1
+#        with:
+#          tag_name: export-${{ inputs.application_uuid }}-${{ github.run_id }}
+#          name: "Export App - ${{ inputs.application_uuid }}"
+#          body: |
+#            Exportación de la aplicación Appian con UUID `${{ inputs.application_uuid }}`
+#            - Entorno origen: `${{ inputs.environment_name }}`
+#            - Descripción: `${{ inputs.description }}`
+#            - Fecha de exportación: `${{ github.run_started_at }}`
+#          files: ${{ env.TARGET_DIR }}/Export_App_${{ inputs.application_uuid }}.zip
+#        env:
+#          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      # - name: Commit configuración y aplicación exportada
+      #   run: |
+      #     git config user.name "github-actions"
+      #     git config user.email "github-actions@github.com"
+      #     git add config/apps_config.json "${{ env.TARGET_DIR }}/Export_App_${{ inputs.application_uuid }}.zip"
+      #     git commit -m "Update apps_config.json and add exported application for ${{ inputs.application_uuid }}"
+      #     git push

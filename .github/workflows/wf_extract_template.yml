@@ -1,0 +1,126 @@
+name: Extraer customizationFileTemplate desde exportación
+
+on:
+  workflow_dispatch:
+    inputs:
+      export_uuid:
+        description: "UUID de la exportación en Appian"
+        required: true
+        type: string
+      application_name:
+        description: "Nombre de la aplicación (para el nombre del archivo)"
+        required: true
+        type: string
+      environment_name:
+        description: "Nombre del entorno destino (qa, prod, etc.)"
+        required: true
+        type: string
+      source_environment:
+        description: "Nombre del entorno origen (dev, qa, prod)"
+        required: true
+        type: string
+
+  workflow_call:
+    inputs:
+      export_uuid:
+        description: "UUID de la exportación en Appian"
+        required: true
+        type: string
+      application_name:
+        description: "Nombre de la aplicación (para el nombre del archivo)"
+        required: true
+        type: string
+      environment_name:
+        description: "Nombre del entorno destino (qa, prod, etc.)"
+        required: true
+        type: string
+      source_environment:
+        description: "Nombre del entorno origen (dev, qa, prod)"
+        required: true
+        type: string
+    secrets:
+      API_KEY:
+        required: true
+      PAT_BOT:
+        required: true
+
+permissions:
+  contents: write
+  pull-requests: write
+
+jobs:
+  extract-template:
+    name: Descargar customizationFileTemplate
+    runs-on: ubuntu-latest
+    environment: ${{ inputs.source_environment }}
+    env:
+      API_KEY: ${{ secrets.API_KEY }}
+
+    steps:
+      - name: Checkout del repositorio
+        uses: actions/checkout@v4
+
+      - name: Instalar jq
+        run: sudo apt-get update && sudo apt-get install -y jq
+
+      - name: Obtener metadata de exportación
+        run: |
+          echo "🔍 Export UUID recibido: ${{ inputs.export_uuid }}"
+          curl --location --request GET "${{ vars.URL }}/suite/deployment-management/v2/deployments/${{ inputs.export_uuid }}" \
+            --header "appian-api-key: ${{ env.API_KEY }}" \
+            --output export_metadata.json
+
+      - name: Extraer y descargar customizationFileTemplate
+        run: |
+          template_url=$(cat export_metadata.json | jq -r '.customizationFileTemplate // empty')
+          if [ -z "$template_url" ]; then
+            echo "❌ No se encontró customizationFileTemplate para esta exportación."
+            echo "Contenido de export_metadata.json:"
+            cat export_metadata.json
+            exit 1
+          fi
+          mkdir -p "deployments/app-${{ inputs.environment_name }}"
+          output_path="deployments/app-${{ inputs.environment_name }}/Custom_File_Template_${{ inputs.application_name }}.properties"
+          curl --location --request GET "$template_url" \
+            --header "appian-api-key: ${{ env.API_KEY }}" \
+            --output "$output_path"
+          echo "✅ Archivo descargado en $output_path"
+
+      - name: Mostrar contenido del archivo descargado
+        run: cat "deployments/app-${{ inputs.environment_name }}/Custom_File_Template_${{ inputs.application_name }}.properties"
+
+      - name: Configurar Git para commit
+        run: |
+          git config user.name "CI Bot"
+          git config user.email "ci-bot@users.noreply.github.com"
+
+      - name: Crear rama y hacer commit del template
+        run: |
+          BRANCH_NAME=fill/customization-${{ inputs.environment_name }}-${{ inputs.export_uuid }}
+          git checkout -b "$BRANCH_NAME"
+          FILE_PATH="deployments/app-${{ inputs.environment_name }}/Custom_File_Template_${{ inputs.application_name }}.properties"
+          git add "$FILE_PATH"
+          git commit -m "chore: agregar template de configuración para ${{ inputs.application_name }} en entorno ${{ inputs.environment_name }}"
+          git fetch origin "$BRANCH_NAME" || true
+          git reset origin/"$BRANCH_NAME" || true
+          git push --force origin "$BRANCH_NAME"
+
+      - name: Crear Pull Request vía API REST
+        run: |
+          BRANCH_NAME=fill/customization-${{ inputs.environment_name }}-${{ inputs.export_uuid }}
+          PR_TITLE="Configurar archivo de propiedades para ${{ inputs.application_name }} [${{ inputs.environment_name }}]"
+          PR_BODY="Se agregó el archivo de configuración .properties generado automáticamente desde la exportación Appian.\nArchivo:\ndeployments/app-${{ inputs.environment_name }}/Custom_File_Template_${{ inputs.application_name }}.properties"
+          API_URL="https://api.github.com/repos/${{ github.repository }}/pulls"
+
+          PAYLOAD=$(jq -n \
+            --arg title "$PR_TITLE" \
+            --arg head "$BRANCH_NAME" \
+            --arg base "main" \
+            --arg body "$PR_BODY" \
+            --argjson draft true \
+            '{title: $title, head: $head, base: $base, body: $body, draft: $draft}')
+
+          curl -X POST "$API_URL" \
+            -H "Authorization: Bearer ${{ secrets.PAT_BOT }}" \
+            -H "Accept: application/vnd.github+json" \
+            -d "$PAYLOAD"

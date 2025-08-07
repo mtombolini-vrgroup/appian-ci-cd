@@ -43,29 +43,41 @@ jobs:
 
       - name: Verificar existencia del paquete
         run: |
-          echo "Verificando existencia del archivo deployments/dev/${{ inputs.package_name }}.zip"
-          if [ ! -f "deployments/dev/${{ inputs.package_name }}.zip" ]; then
-            echo "❌ El archivo no existe: deployments/dev/${{ inputs.package_name }}.zip"
+          # ── Normalizar nombre recibido ──────────────────────────────────
+          CLEAN_NAME=$(echo "${{ inputs.package_name }}" \
+                       | sed -e 's/^Export App - //' -e 's/\.zip$//')
+
+          # ── 1ᵉʳ intento: Pkg_<name>.zip en deployments/pkg-* ────────────
+          PKG_PATH=$(find deployments/pkg-* -type f -name "Pkg_${CLEAN_NAME}.zip" 2>/dev/null | head -n1)
+
+          # ── 2ᵒ intento: Export_App_<uuid>.zip en deployments/app-* ─────
+          if [ -z "$PKG_PATH" ]; then
+            PKG_PATH=$(find deployments/app-* -type f -name "Export_App_${CLEAN_NAME}.zip" 2>/dev/null | head -n1)
+          fi
+
+          if [ -z "$PKG_PATH" ]; then
+            echo "❌ No se encontró Pkg_${CLEAN_NAME}.zip ni Export_App_${CLEAN_NAME}.zip en deployments/"
             exit 1
           fi
 
-      - name: Listar contenido del directorio de paquetes
-        run: |
-          echo "Contenido de deployments/dev:"
-          ls -lh deployments/dev
+          BASENAME=$(basename "$PKG_PATH")
+          echo "✅ Paquete encontrado: $PKG_PATH"
+          echo "PKG_PATH=$PKG_PATH"   >> "$GITHUB_ENV"
+          echo "BASENAME=$BASENAME"   >> "$GITHUB_ENV"
 
-      - name: Ejecutar importación del paquete en QA
+      - name: Ejecutar importación del paquete en ${{ inputs.environment_name }}
         run: |
-          PACKAGE_FILENAME="${{ inputs.package_name }}.zip"
+          JSON_PAYLOAD=$(jq -nc \
+             --arg name  "Imported Package" \
+             --arg desc  "${{ inputs.description }}" \
+             --arg file  "${BASENAME}" \
+             '{name:$name,description:$desc,packageFileName:$file}')
+
           curl --location --request POST "${{ vars.URL }}/suite/deployment-management/v2/deployments" \
-          --header "appian-api-key: ${{ secrets.API_KEY }}" \
-          --header "Action-Type: import" \
-          --form "json={
-            \"name\": \"Imported Package\",
-            \"description\": \"${{ inputs.description }}\",
-            \"packageFileName\": \"$PACKAGE_FILENAME\"
-          }" \
-          --form "packageFileName=@deployments/dev/${PACKAGE_FILENAME}"
+            --header "appian-api-key: ${{ secrets.API_KEY }}" \
+            --header "Action-Type: import" \
+            --form "json=${JSON_PAYLOAD}" \
+            --form "packageFileName=@${PKG_PATH}"
 
       - name: Confirmar importación
         run: echo "✅ Importación completada para el paquete ${{ inputs.package_name }}"
